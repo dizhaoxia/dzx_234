@@ -19,13 +19,21 @@ if (!fs.existsSync(FILES_DIR)) fs.mkdirSync(FILES_DIR, { recursive: true })
 
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
-    const fileHash = req.body.fileHash
+    const fileHash = req.query.fileHash as string
+    if (!fileHash) {
+      cb(new Error('fileHash is required'), '')
+      return
+    }
     const chunkDir = path.join(CHUNKS_DIR, fileHash)
     if (!fs.existsSync(chunkDir)) fs.mkdirSync(chunkDir, { recursive: true })
     cb(null, chunkDir)
   },
   filename: (req, file, cb) => {
-    const chunkIndex = req.body.chunkIndex
+    const chunkIndex = req.query.chunkIndex as string
+    if (!chunkIndex) {
+      cb(new Error('chunkIndex is required'), '')
+      return
+    }
     cb(null, chunkIndex)
   },
 })

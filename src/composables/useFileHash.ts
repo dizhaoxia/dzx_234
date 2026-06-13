@@ -1,54 +1,80 @@
 import { ref } from 'vue'
-import SparkMD5 from 'spark-md5'
+import HashWorker from '@/workers/hashWorker.ts?worker'
 
 const CHUNK_SIZE = 2 * 1024 * 1024
+
+interface WorkerProgressMsg {
+  type: 'progress'
+  progress: number
+}
+
+interface WorkerResultMsg {
+  type: 'result'
+  hash: string
+}
+
+interface WorkerErrorMsg {
+  type: 'error'
+  error: string
+}
+
+type WorkerMessage = WorkerProgressMsg | WorkerResultMsg | WorkerErrorMsg
 
 export function useFileHash() {
   const hashProgress = ref(0)
   const fileHash = ref('')
   const isCalculating = ref(false)
+  let worker: Worker | null = null
+
+  function terminateWorker() {
+    if (worker) {
+      worker.terminate()
+      worker = null
+    }
+  }
 
   async function calculateHash(file: File): Promise<string> {
     isCalculating.value = true
     hashProgress.value = 0
     fileHash.value = ''
+    terminateWorker()
 
     return new Promise((resolve, reject) => {
-      const chunks = Math.ceil(file.size / CHUNK_SIZE)
-      let currentChunk = 0
-      const spark = new SparkMD5.ArrayBuffer()
-      const reader = new FileReader()
+      worker = new HashWorker()
 
-      reader.onload = (e) => {
-        if (e.target?.result) {
-          spark.append(e.target.result as ArrayBuffer)
-        }
-        currentChunk++
-        hashProgress.value = Math.round((currentChunk / chunks) * 100)
-
-        if (currentChunk < chunks) {
-          loadNext()
-        } else {
-          const hash = spark.end()
-          fileHash.value = hash
+      worker.onmessage = (e: MessageEvent<WorkerMessage>) => {
+        const msg = e.data
+        if (msg.type === 'progress') {
+          hashProgress.value = msg.progress
+        } else if (msg.type === 'result') {
+          fileHash.value = msg.hash
           isCalculating.value = false
-          resolve(hash)
+          terminateWorker()
+          resolve(msg.hash)
+        } else if (msg.type === 'error') {
+          isCalculating.value = false
+          terminateWorker()
+          reject(new Error(msg.error))
         }
       }
 
-      reader.onerror = () => {
+      worker.onerror = (err) => {
         isCalculating.value = false
-        reject(new Error('File reading error'))
+        terminateWorker()
+        reject(new Error(err.message || 'Worker error'))
       }
 
-      function loadNext() {
-        const start = currentChunk * CHUNK_SIZE
-        const end = Math.min(start + CHUNK_SIZE, file.size)
-        reader.readAsArrayBuffer(file.slice(start, end))
-      }
-
-      loadNext()
+      worker.postMessage({
+        type: 'calculate',
+        file,
+        chunkSize: CHUNK_SIZE,
+      })
     })
+  }
+
+  function cancelHash() {
+    terminateWorker()
+    isCalculating.value = false
   }
 
   return {
@@ -56,5 +82,6 @@ export function useFileHash() {
     fileHash,
     isCalculating,
     calculateHash,
+    cancelHash,
   }
 }
