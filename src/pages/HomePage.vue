@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { ref, computed, watch, nextTick, onMounted } from 'vue'
+import { ref, computed, watch, nextTick } from 'vue'
 import { useFileHash } from '@/composables/useFileHash'
-import { useChunkUpload, type ChunkState } from '@/composables/useChunkUpload'
-import { formatFileSize } from '@/lib/utils'
+import { useChunkUpload } from '@/composables/useChunkUpload'
+import { useUploadLog } from '@/composables/useUploadLog'
 
-const { hashProgress, fileHash, isCalculating, calculateHash, cancelHash } = useFileHash()
+const { logs, addLog, clearLogs } = useUploadLog()
+const { hashProgress, fileHash, isCalculating, calculateHash } = useFileHash()
 const {
   uploadProgress,
   isUploading,
@@ -13,16 +14,15 @@ const {
   totalChunks,
   uploadedCount,
   progressText,
-  logs,
-  useMockApiFlag,
+  useMock,
   startUpload,
   pauseUpload,
   resumeUpload,
   mergeChunks,
   checkFileExists,
   reset,
-  resetLogs,
-} = useChunkUpload()
+  retryAll,
+} = useChunkUpload(addLog)
 
 const selectedFile = ref<File | null>(null)
 const concurrency = ref(3)
@@ -30,16 +30,27 @@ const uploadResult = ref<{ success: boolean; url?: string; message?: string } | 
 const isInstantUpload = ref(false)
 const isMerging = ref(false)
 const errorMessage = ref('')
-const logContainerRef = ref<HTMLDivElement | null>(null)
-const isRestarting = ref(false)
+const logContainer = ref<HTMLElement | null>(null)
 
 const fileSizeText = computed(() => {
   if (!selectedFile.value) return ''
-  return formatFileSize(selectedFile.value.size)
+  const size = selectedFile.value.size
+  if (size < 1024) return `${size} B`
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(2)} KB`
+  if (size < 1024 * 1024 * 1024) return `${(size / 1024 / 1024).toFixed(2)} MB`
+  return `${(size / 1024 / 1024 / 1024).toFixed(2)} GB`
 })
 
 const canStart = computed(() => {
   return selectedFile.value && !isCalculating.value && !isUploading.value
+})
+
+const failedCount = computed(() => {
+  return chunkStatuses.value.filter((c) => c.status === 'error').length
+})
+
+const retryingCount = computed(() => {
+  return chunkStatuses.value.filter((c) => c.status === 'retrying').length
 })
 
 const chunkGridCols = computed(() => {
@@ -51,57 +62,47 @@ const chunkGridCols = computed(() => {
   return 20
 })
 
-const chunkStats = computed(() => {
-  const stats = { pending: 0, uploading: 0, done: 0, error: 0, retrying: 0 }
-  chunkStatuses.value.forEach((c) => {
-    stats[c.status]++
-  })
-  return stats
-})
-
 function getChunkStatusClass(status: string): string {
   switch (status) {
     case 'done':
       return 'chunk-done'
     case 'uploading':
       return 'chunk-uploading'
-    case 'retrying':
-      return 'chunk-retrying'
     case 'error':
       return 'chunk-error'
+    case 'retrying':
+      return 'chunk-retrying'
     default:
       return 'chunk-pending'
   }
 }
 
-function getChunkStatusLabel(status: ChunkState): string {
-  switch (status) {
-    case 'pending': return '等待中'
-    case 'uploading': return '上传中'
-    case 'done': return '成功'
-    case 'error': return '失败'
-    case 'retrying': return '重试中'
+function getChunkTooltip(chunk: { index: number; status: string; retryCount: number }): string {
+  const statusMap: Record<string, string> = {
+    pending: '等待中',
+    uploading: '上传中',
+    done: '已完成',
+    error: '失败',
+    retrying: '重试中',
   }
+  let tip = `分片 ${chunk.index}: ${statusMap[chunk.status] || chunk.status}`
+  if (chunk.retryCount > 0) {
+    tip += ` (重试 ${chunk.retryCount} 次)`
+  }
+  return tip
 }
 
-function getLogClass(type: string): string {
-  switch (type) {
-    case 'success': return 'log-success'
-    case 'warning': return 'log-warning'
-    case 'error': return 'log-error'
-    default: return 'log-info'
-  }
-}
-
-watch(
-  () => logs.value.length,
-  async () => {
-    await nextTick()
-    if (logContainerRef.value) {
-      logContainerRef.value.scrollTop = logContainerRef.value.scrollHeight
+function scrollToBottom() {
+  nextTick(() => {
+    if (logContainer.value) {
+      logContainer.value.scrollTop = logContainer.value.scrollHeight
     }
-  },
-)
+  })
+}
+
+watch(logs, () => {
+  scrollToBottom()
+}, { deep: true })
 
 function handleFileSelect(e: Event) {
   const target = e.target as HTMLInputElement
@@ -125,21 +126,20 @@ function handleDragOver(e: DragEvent) {
 
 function resetState() {
   reset()
-  resetLogs()
   uploadResult.value = null
   isInstantUpload.value = false
   isMerging.value = false
   errorMessage.value = ''
-  isRestarting.value = false
 }
 
 async function handleStart() {
   if (!selectedFile.value) return
   errorMessage.value = ''
+  addLog('info', `开始计算文件 MD5: ${selectedFile.value.name} (${fileSizeText.value})`)
 
   try {
-    resetLogs()
     const hash = await calculateHash(selectedFile.value)
+    addLog('success', `MD5 计算完成: ${hash}`)
 
     const existResult = await checkFileExists(hash)
     if (existResult.exists && existResult.url) {
@@ -149,6 +149,7 @@ async function handleStart() {
         url: existResult.url,
         message: '秒传成功！文件已存在服务器',
       }
+      addLog('success', '秒传命中！文件已存在，无需上传')
       return
     }
 
@@ -172,6 +173,7 @@ async function handleStart() {
       return
     }
     errorMessage.value = err instanceof Error ? err.message : '上传失败'
+    addLog('error', errorMessage.value)
   }
 }
 
@@ -184,7 +186,6 @@ function handleResume() {
 }
 
 function handleCancel() {
-  cancelHash()
   pauseUpload()
   resetState()
   selectedFile.value = null
@@ -192,41 +193,17 @@ function handleCancel() {
   if (fileInput) fileInput.value = ''
 }
 
-async function handleRestart() {
-  if (!selectedFile.value) return
-  isRestarting.value = true
+function handleRetryAll() {
   errorMessage.value = ''
-  uploadResult.value = null
-  isInstantUpload.value = false
-  isMerging.value = false
+  retryAll()
+}
 
-  reset()
-  resetLogs()
-
-  try {
-    const hash = fileHash.value || await calculateHash(selectedFile.value)
-    await startUpload(selectedFile.value, hash, concurrency.value)
-
-    isMerging.value = true
-    const mergeResult = await mergeChunks(hash, selectedFile.value.name, totalChunks.value)
-    isMerging.value = false
-    isRestarting.value = false
-
-    if (mergeResult.success) {
-      uploadResult.value = {
-        success: true,
-        url: mergeResult.url,
-        message: '上传成功！',
-      }
-    } else {
-      errorMessage.value = '文件合并失败'
-    }
-  } catch (err) {
-    isRestarting.value = false
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      return
-    }
-    errorMessage.value = err instanceof Error ? err.message : '上传失败'
+function handleReupload() {
+  addLog('info', '重置所有状态，准备重新上传')
+  resetState()
+  clearLogs()
+  if (selectedFile.value) {
+    handleStart()
   }
 }
 
@@ -235,29 +212,25 @@ function openFilePicker() {
   if (fileInput) fileInput.click()
 }
 
-watch(
-  () => chunkStatuses.value.filter((c) => c.status === 'error').length,
-  (count) => {
-    if (count > 0) {
-      errorMessage.value = `有 ${count} 个分片上传失败，请暂停后点击重新上传`
-    }
-  },
-)
-
-onMounted(() => {
-  useMockApiFlag.value = true
+watch(failedCount, (count) => {
+  if (count > 0) {
+    errorMessage.value = `有 ${count} 个分片上传失败`
+  } else {
+    errorMessage.value = ''
+  }
 })
 </script>
 
 <template>
   <div class="upload-container">
     <h1 class="upload-title">大文件分片上传器</h1>
-    <p class="upload-subtitle">支持断点续传、秒传、并发上传、自动重试、Worker哈希计算</p>
+    <p class="upload-subtitle">支持断点续传 · 秒传 · 并发上传 · 自动重试</p>
 
-    <div class="api-toggle">
+    <div class="mock-toggle">
       <label class="toggle-label">
-        <input type="checkbox" v-model="useMockApiFlag" />
-        <span>使用 Mock API（演示模式）</span>
+        <input type="checkbox" v-model="useMock" class="toggle-input" />
+        <span class="toggle-switch"></span>
+        <span class="toggle-text">{{ useMock ? 'Mock API' : '真实 API' }}</span>
       </label>
     </div>
 
@@ -270,7 +243,7 @@ onMounted(() => {
     >
       <div class="drop-zone-icon">📁</div>
       <div class="drop-zone-text">点击或拖拽文件到此处上传</div>
-      <div class="drop-zone-hint">支持任意大小文件 · 5MB/分片</div>
+      <div class="drop-zone-hint">支持任意大小文件</div>
     </div>
 
     <input
@@ -294,7 +267,7 @@ onMounted(() => {
 
       <div v-if="isCalculating" class="progress-section">
         <div class="progress-label">
-          <span>🧵 Worker 正在计算 MD5...</span>
+          <span>正在计算 MD5 (Worker 线程)...</span>
           <span>{{ hashProgress }}%</span>
         </div>
         <div class="progress-bar">
@@ -309,12 +282,11 @@ onMounted(() => {
 
       <div v-if="(isUploading || isPaused || isMerging || uploadResult) && !isCalculating" class="progress-section">
         <div class="progress-label">
-          <span v-if="isInstantUpload">⚡ 秒传成功</span>
-          <span v-else-if="isMerging">🔗 正在合并分片...</span>
-          <span v-else-if="isRestarting">🔄 重新上传中...</span>
-          <span v-else-if="isUploading && !isPaused">📤 上传中...</span>
-          <span v-else-if="isPaused">⏸️ 已暂停</span>
-          <span v-else-if="uploadResult?.success">✅ 上传完成</span>
+          <span v-if="isInstantUpload">秒传成功</span>
+          <span v-else-if="isMerging">正在合并分片...</span>
+          <span v-else-if="isUploading && !isPaused">上传中... (重试中: {{ retryingCount }})</span>
+          <span v-else-if="isPaused">已暂停</span>
+          <span v-else-if="uploadResult?.success">上传完成</span>
           <span>{{ uploadProgress }}%</span>
         </div>
         <div class="progress-bar">
@@ -323,20 +295,12 @@ onMounted(() => {
         <div v-if="!isInstantUpload" class="progress-count">{{ progressText }} 分片</div>
       </div>
 
-      <div v-if="chunkStatuses.length > 0" class="chunk-stats">
-        <span class="stat-item stat-done">✅ {{ chunkStats.done }} 成功</span>
-        <span class="stat-item stat-uploading">📤 {{ chunkStats.uploading }} 上传中</span>
-        <span class="stat-item stat-retrying">🔄 {{ chunkStats.retrying }} 重试中</span>
-        <span class="stat-item stat-pending">⏳ {{ chunkStats.pending }} 等待中</span>
-        <span class="stat-item stat-error">❌ {{ chunkStats.error }} 失败</span>
-      </div>
-
       <div v-if="chunkStatuses.length > 0" class="chunk-grid-wrapper">
         <div class="chunk-legend">
-          <span class="legend-item"><span class="legend-box chunk-done"></span>成功</span>
+          <span class="legend-item"><span class="legend-box chunk-done"></span>已完成</span>
           <span class="legend-item"><span class="legend-box chunk-uploading"></span>上传中</span>
-          <span class="legend-item"><span class="legend-box chunk-retrying"></span>重试中</span>
           <span class="legend-item"><span class="legend-box chunk-pending"></span>等待中</span>
+          <span class="legend-item"><span class="legend-box chunk-retrying"></span>重试中</span>
           <span class="legend-item"><span class="legend-box chunk-error"></span>失败</span>
         </div>
         <div
@@ -348,26 +312,8 @@ onMounted(() => {
             :key="chunk.index"
             class="chunk-item"
             :class="getChunkStatusClass(chunk.status)"
-            :title="`分片 ${chunk.index}: ${getChunkStatusLabel(chunk.status)}${chunk.retries ? ` (重试${chunk.retries}次)` : ''}${chunk.error ? ` - ${chunk.error}` : ''}`"
+            :title="getChunkTooltip(chunk)"
           ></div>
-        </div>
-      </div>
-
-      <div v-if="logs.length > 0" class="log-section">
-        <div class="log-header">
-          <span>📋 实时日志</span>
-          <button class="btn-clear-log" @click="resetLogs">清空</button>
-        </div>
-        <div ref="logContainerRef" class="log-container">
-          <div
-            v-for="log in logs"
-            :key="log.id"
-            class="log-entry"
-            :class="getLogClass(log.type)"
-          >
-            <span class="log-time">[{{ log.timestamp }}]</span>
-            <span class="log-msg">{{ log.message }}</span>
-          </div>
         </div>
       </div>
 
@@ -421,12 +367,11 @@ onMounted(() => {
             继续上传
           </button>
           <button
-            v-if="(isUploading || isMerging || uploadResult?.success || errorMessage) && !isRestarting"
-            class="btn btn-secondary"
-            @click="handleRestart"
-            :disabled="isMerging && !uploadResult?.success && !errorMessage"
+            v-if="failedCount > 0 && !isMerging"
+            class="btn btn-retry"
+            @click="handleRetryAll"
           >
-            🔄 重新上传
+            重试失败分片 ({{ failedCount }})
           </button>
           <button
             v-if="(isUploading || isMerging) && !uploadResult?.success"
@@ -442,6 +387,31 @@ onMounted(() => {
           >
             重新选择文件
           </button>
+          <button
+            v-if="uploadResult?.success || isInstantUpload"
+            class="btn btn-secondary"
+            @click="handleReupload"
+          >
+            重新上传
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="logs.length > 0" class="log-section">
+      <div class="log-header">
+        <span class="log-title">📋 实时日志</span>
+        <button class="log-clear-btn" @click="clearLogs">清空</button>
+      </div>
+      <div ref="logContainer" class="log-list">
+        <div
+          v-for="log in logs"
+          :key="log.id"
+          class="log-item"
+          :class="`log-${log.level}`"
+        >
+          <span class="log-time">[{{ log.time }}]</span>
+          <span class="log-msg">{{ log.message }}</span>
         </div>
       </div>
     </div>
@@ -450,7 +420,7 @@ onMounted(() => {
 
 <style scoped>
 .upload-container {
-  max-width: 820px;
+  max-width: 720px;
   margin: 0 auto;
   padding: 40px 24px;
 }
@@ -470,21 +440,57 @@ onMounted(() => {
   margin: 0 0 24px;
 }
 
-.api-toggle {
-  text-align: center;
+.mock-toggle {
+  display: flex;
+  justify-content: flex-end;
   margin-bottom: 20px;
 }
 
 .toggle-label {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 13px;
-  color: #606266;
   cursor: pointer;
-  background: #f5f7fa;
-  padding: 6px 14px;
-  border-radius: 20px;
+  font-size: 13px;
+  color: #555;
+}
+
+.toggle-input {
+  display: none;
+}
+
+.toggle-switch {
+  position: relative;
+  width: 40px;
+  height: 22px;
+  background: #dcdfe6;
+  border-radius: 11px;
+  transition: background 0.3s;
+}
+
+.toggle-switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  background: #fff;
+  border-radius: 50%;
+  transition: transform 0.3s;
+}
+
+.toggle-input:checked + .toggle-switch {
+  background: #409eff;
+}
+
+.toggle-input:checked + .toggle-switch::after {
+  transform: translateX(18px);
+}
+
+.toggle-text {
+  font-weight: 500;
+  min-width: 70px;
 }
 
 .drop-zone {
@@ -641,28 +647,13 @@ onMounted(() => {
   white-space: nowrap;
 }
 
-.chunk-stats {
-  display: flex;
-  gap: 12px;
-  flex-wrap: wrap;
-  font-size: 12px;
-  margin-bottom: 16px;
-  padding: 8px 12px;
-  background: #f5f7fa;
-  border-radius: 6px;
-}
-
-.stat-item {
-  font-weight: 500;
-}
-
 .chunk-grid-wrapper {
   margin-bottom: 20px;
 }
 
 .chunk-legend {
   display: flex;
-  gap: 16px;
+  gap: 12px;
   font-size: 12px;
   color: #666;
   margin-bottom: 12px;
@@ -707,7 +698,7 @@ onMounted(() => {
 
 .chunk-retrying {
   background: #e6a23c;
-  animation: pulse 0.6s ease-in-out infinite;
+  animation: pulse 0.8s ease-in-out infinite;
 }
 
 .chunk-error {
@@ -721,77 +712,6 @@ onMounted(() => {
   50% {
     opacity: 0.5;
   }
-}
-
-.log-section {
-  margin-bottom: 20px;
-  border: 1px solid #e4e7ed;
-  border-radius: 8px;
-  overflow: hidden;
-}
-
-.log-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 8px 14px;
-  background: #f5f7fa;
-  font-size: 13px;
-  font-weight: 500;
-  color: #606266;
-  border-bottom: 1px solid #e4e7ed;
-}
-
-.btn-clear-log {
-  background: none;
-  border: none;
-  color: #909399;
-  font-size: 12px;
-  cursor: pointer;
-  padding: 2px 8px;
-  border-radius: 4px;
-  transition: all 0.2s;
-}
-
-.btn-clear-log:hover {
-  background: #e4e7ed;
-  color: #606266;
-}
-
-.log-container {
-  max-height: 200px;
-  overflow-y: auto;
-  background: #1e1e1e;
-  padding: 10px 14px;
-  font-family: 'SF Mono', Monaco, monospace;
-  font-size: 12px;
-  line-height: 1.6;
-}
-
-.log-entry {
-  display: flex;
-  gap: 8px;
-}
-
-.log-time {
-  color: #888;
-  flex-shrink: 0;
-}
-
-.log-info .log-msg {
-  color: #d4d4d4;
-}
-
-.log-success .log-msg {
-  color: #67c23a;
-}
-
-.log-warning .log-msg {
-  color: #e6a23c;
-}
-
-.log-error .log-msg {
-  color: #f56c6c;
 }
 
 .error-message {
@@ -894,18 +814,18 @@ onMounted(() => {
   min-width: 120px;
 }
 
-.btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
 .btn-primary {
   background: linear-gradient(135deg, #409eff, #2b85e4);
   color: #fff;
 }
 
-.btn-primary:hover:not(:disabled) {
+.btn-primary:hover {
   background: linear-gradient(135deg, #66b1ff, #409eff);
+}
+
+.btn-primary:disabled {
+  background: #a0cfff;
+  cursor: not-allowed;
 }
 
 .btn-warning {
@@ -913,7 +833,7 @@ onMounted(() => {
   color: #fff;
 }
 
-.btn-warning:hover:not(:disabled) {
+.btn-warning:hover {
   background: linear-gradient(135deg, #ebb563, #e6a23c);
 }
 
@@ -922,16 +842,104 @@ onMounted(() => {
   color: #fff;
 }
 
-.btn-danger:hover:not(:disabled) {
+.btn-danger:hover {
   background: linear-gradient(135deg, #f78989, #f56c6c);
 }
 
-.btn-secondary {
-  background: linear-gradient(135deg, #909399, #606266);
+.btn-retry {
+  background: linear-gradient(135deg, #e6a23c, #cf8a2e);
   color: #fff;
 }
 
-.btn-secondary:hover:not(:disabled) {
+.btn-retry:hover {
+  background: linear-gradient(135deg, #ebb563, #e6a23c);
+}
+
+.btn-secondary {
+  background: linear-gradient(135deg, #909399, #73767a);
+  color: #fff;
+}
+
+.btn-secondary:hover {
   background: linear-gradient(135deg, #a6a9ad, #909399);
+}
+
+.log-section {
+  margin-top: 24px;
+  background: #fff;
+  border-radius: 12px;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
+  overflow: hidden;
+}
+
+.log-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 12px 16px;
+  border-bottom: 1px solid #eee;
+  background: #fafafa;
+}
+
+.log-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #333;
+}
+
+.log-clear-btn {
+  font-size: 12px;
+  color: #909399;
+  background: none;
+  border: 1px solid #dcdfe6;
+  border-radius: 4px;
+  padding: 2px 10px;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.log-clear-btn:hover {
+  color: #f56c6c;
+  border-color: #f56c6c;
+}
+
+.log-list {
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 8px 0;
+  font-family: 'SF Mono', Monaco, 'Cascadia Code', monospace;
+  font-size: 12px;
+  line-height: 1.8;
+}
+
+.log-item {
+  padding: 2px 16px;
+  display: flex;
+  gap: 8px;
+}
+
+.log-time {
+  color: #909399;
+  flex-shrink: 0;
+}
+
+.log-msg {
+  word-break: break-all;
+}
+
+.log-info .log-msg {
+  color: #606266;
+}
+
+.log-success .log-msg {
+  color: #67c23a;
+}
+
+.log-warning .log-msg {
+  color: #e6a23c;
+}
+
+.log-error .log-msg {
+  color: #f56c6c;
 }
 </style>
